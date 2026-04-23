@@ -229,6 +229,8 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             stop_reason = "completed"
         else:
             stop_reason = finish_reason  # for more stop reason in the future
+        extra_fields["finish_reason"] = finish_reason
+        extra_fields["stop_reason"] = stop_reason
 
         num_preempted = None
         if final_res.request_output is not None and hasattr(final_res.request_output, "num_preempted"):

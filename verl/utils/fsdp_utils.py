@@ -96,6 +96,11 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False):
         return None
 
     default_transformer_cls_names_to_wrap = getattr(module, "_no_split_modules", None)
+    if default_transformer_cls_names_to_wrap is None and getattr(getattr(module, "config", None), "model_type", None) in {
+        "qwen3_5",
+        "qwen3_5_text",
+    }:
+        default_transformer_cls_names_to_wrap = ["Qwen3_5DecoderLayer"]
     fsdp_transformer_layer_cls_to_wrap = _get_attr(
         "transformer_layer_cls_to_wrap", default_transformer_cls_names_to_wrap
     )
@@ -126,6 +131,16 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False):
         transformer_cls_to_wrap = set()
         for layer_class in fsdp_transformer_layer_cls_to_wrap:
             transformer_cls = get_module_class_from_name(module, layer_class)
+            if transformer_cls is None:
+                for submodule in module.modules():
+                    if submodule.__class__.__name__ == layer_class:
+                        transformer_cls = submodule.__class__
+                        break
+            if transformer_cls is None and layer_class.startswith("Qwen"):
+                for submodule in module.modules():
+                    if submodule.__class__.__name__ == "Qwen3_5DecoderLayer":
+                        transformer_cls = submodule.__class__
+                        break
             if transformer_cls is None:
                 raise Exception("Could not find the transformer layer class to wrap in the model.")
             else:

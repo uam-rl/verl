@@ -32,6 +32,23 @@ MLFLOW_MAX_ATTEMPTS = 3
 MLFLOW_SLEEP_SECONDS = 5
 
 
+def _is_scalar_metric(value: Any) -> bool:
+    import numbers
+
+    return isinstance(value, (numbers.Number, bool))
+
+
+def _flatten_scalar_metrics(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    flattened: dict[str, Any] = {}
+    for key, value in data.items():
+        full_key = f"{prefix}{key}" if not prefix else f"{prefix}/{key}"
+        if _is_scalar_metric(value):
+            flattened[full_key] = value
+        elif isinstance(value, dict):
+            flattened.update(_flatten_scalar_metrics(value, prefix=full_key))
+    return flattened
+
+
 class Tracking:
     """A unified tracking interface for logging experiment data to multiple backends.
 
@@ -67,6 +84,7 @@ class Tracking:
                 assert backend in self.supported_backend, f"{backend} is not supported"
 
         self.logger = {}
+        self._finished = False
 
         if "tracking" in default_backend or "wandb" in default_backend:
             import os
@@ -78,6 +96,8 @@ class Tracking:
                 settings = wandb.Settings(https_proxy=config["trainer"]["wandb_proxy"])
             entity = os.environ.get("WANDB_ENTITY", None)
             wandb.init(project=project_name, name=experiment_name, entity=entity, config=config, settings=settings)
+            wandb.define_metric("training/global_step")
+            wandb.define_metric("*", step_metric="training/global_step")
             self.logger["wandb"] = wandb
 
         if "trackio" in default_backend:
@@ -181,11 +201,26 @@ class Tracking:
     def log(self, data, step, backend=None):
         for default_backend, logger_instance in self.logger.items():
             if backend is None or default_backend in backend:
+                if default_backend == "wandb":
+                    import wandb
+
+                    wandb_data = _flatten_scalar_metrics(data)
+                    wandb_data["training/global_step"] = step
+                    logger_instance.log(data=wandb_data, step=step)
+                    continue
                 logger_instance.log(data=data, step=step)
 
-    def __del__(self):
+    def finish(self):
+        if self._finished:
+            return
+        self._finished = True
+
         if "wandb" in self.logger:
-            self.logger["wandb"].finish(exit_code=0)
+            try:
+                if getattr(self.logger["wandb"], "run", None) is not None:
+                    self.logger["wandb"].finish(exit_code=0)
+            except Exception as exc:
+                logger.debug("Ignoring wandb finish error during tracker cleanup: %s", exc)
         if "swanlab" in self.logger:
             self.logger["swanlab"].finish()
         if "vemlp_wandb" in self.logger:
@@ -198,6 +233,9 @@ class Tracking:
             self.logger["trackio"].finish()
         if "file" in self.logger:
             self.logger["file"].finish()
+
+    def __del__(self):
+        self.finish()
 
 
 class ClearMLLogger:

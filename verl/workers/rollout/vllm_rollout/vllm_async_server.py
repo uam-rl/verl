@@ -537,6 +537,9 @@ class vLLMHttpServer:
             stop_reason = "completed"
         else:
             stop_reason = finish_reason  # for more stop reason in the future
+        extra_fields["finish_reason"] = finish_reason
+        extra_fields["stop_reason"] = stop_reason
+        extra_fields["response_token_count"] = len(token_ids)
 
         num_preempted = None
 

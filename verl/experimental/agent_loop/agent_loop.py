@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import json
 import logging
+import math
 import os
 import random
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Optional
 from uuid import uuid4
@@ -639,9 +642,9 @@ class AgentLoopWorker:
                 data_config=DictConfigWrap(self.config.data),
             )
             output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
-            return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
+            return await self._agent_loop_postprocess(output, trajectory["validate"], trajectory=trajectory, **kwargs)
 
-    async def _agent_loop_postprocess(self, output, validate, **kwargs) -> _InternalAgentLoopOutput:
+    async def _agent_loop_postprocess(self, output, validate, trajectory=None, **kwargs) -> _InternalAgentLoopOutput:
         """Perform post-processing operations on the output of each individual agent loop."""
         output.extra_fields["raw_prompt"] = kwargs["raw_prompt"]
 
@@ -747,6 +750,7 @@ class AgentLoopWorker:
             position_ids=position_ids,
             kwargs=kwargs,
         )
+        await self._dump_incremental_output(output, validate=validate, trajectory=trajectory, sample_kwargs=kwargs)
         await self._compute_teacher_logprobs(
             output,
             prompt_ids=output.prompt_ids,
@@ -914,6 +918,121 @@ class AgentLoopWorker:
             output.extra_fields["teacher_ids"] = teacher_ids
             output.extra_fields["teacher_logprobs"] = teacher_logprobs
 
+    def _json_safe(self, value):
+        if isinstance(value, dict):
+            return {str(k): self._json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._json_safe(v) for v in value]
+        if isinstance(value, np.ndarray):
+            return self._json_safe(value.tolist())
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, torch.Tensor):
+            return self._json_safe(value.detach().cpu().tolist())
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return value
+
+    def _get_incremental_rollout_dir(self, validate: bool) -> str | None:
+        trainer_config = self.config.get("trainer", {})
+        explicit_dir = trainer_config.get("incremental_rollout_data_dir", None)
+        if explicit_dir:
+            return explicit_dir
+
+        parent_key = "validation_data_dir" if validate else "rollout_data_dir"
+        parent_dir = trainer_config.get(parent_key, None)
+        if parent_dir:
+            return os.path.join(parent_dir, "incremental")
+        return None
+
+    async def _dump_incremental_output(
+        self,
+        output: AgentLoopOutput,
+        *,
+        validate: bool,
+        trajectory: dict[str, Any] | None,
+        sample_kwargs: dict[str, Any],
+    ) -> None:
+        dump_dir = self._get_incremental_rollout_dir(validate)
+        if not dump_dir:
+            return
+
+        loop = get_event_loop()
+        await loop.run_in_executor(
+            None,
+            self._dump_incremental_output_sync,
+            dump_dir,
+            output,
+            validate,
+            trajectory or {},
+            sample_kwargs,
+        )
+
+    def _dump_incremental_output_sync(
+        self,
+        dump_dir: str,
+        output: AgentLoopOutput,
+        validate: bool,
+        trajectory: dict[str, Any],
+        sample_kwargs: dict[str, Any],
+    ) -> None:
+        os.makedirs(dump_dir, exist_ok=True)
+
+        prompt_text = self.tokenizer.decode(output.prompt_ids, skip_special_tokens=False)
+        response_text = self.tokenizer.decode(output.response_ids, skip_special_tokens=False)
+        response_text_skip_special = self.tokenizer.decode(output.response_ids, skip_special_tokens=True)
+        reward_extra_info = output.extra_fields.get("reward_extra_info", {})
+
+        phase = "validation" if validate else "train"
+        step = int(trajectory.get("step", -1))
+        filename = os.path.join(dump_dir, f"{phase}_step_{step:08d}.jsonl")
+        response_token_count = len(output.response_ids)
+        max_response_length = int(self.rollout_config.response_length)
+        finish_reason = output.extra_fields.get("finish_reason")
+
+        entry = {
+            "written_at_unix": time.time(),
+            "phase": phase,
+            "step": step,
+            "sample_index": self._json_safe(trajectory.get("sample_index")),
+            "rollout_n": self._json_safe(trajectory.get("rollout_n")),
+            "uid": self._json_safe(sample_kwargs.get("uid")),
+            "data_source": self._json_safe(sample_kwargs.get("data_source")),
+            "prompt_token_count": len(output.prompt_ids),
+            "response_token_count": response_token_count,
+            "response_mask_token_count": int(sum(output.response_mask)),
+            "max_response_length": max_response_length,
+            "finish_reason": self._json_safe(finish_reason),
+            "stop_reason": self._json_safe(output.extra_fields.get("stop_reason")),
+            "hit_response_cap": finish_reason == "length" or response_token_count >= max_response_length,
+            "reasoning_prompt_open": prompt_text.rstrip().endswith("<think>"),
+            "reasoning_close_seen": "</think>" in response_text,
+            "typst_solve_seen": "#let solve" in response_text,
+            "reward_score": self._json_safe(output.reward_score),
+            "reward_extra_info": self._json_safe(reward_extra_info),
+            "metrics": self._json_safe(output.metrics.model_dump()),
+            "extra_info": self._json_safe(sample_kwargs.get("extra_info")),
+            "raw_prompt": self._json_safe(sample_kwargs.get("raw_prompt")),
+            "prompt_text": prompt_text,
+            "response_text": response_text,
+            "response_text_skip_special": response_text_skip_special,
+        }
+
+        line = json.dumps(entry, ensure_ascii=False, default=str) + "\n"
+        with open(filename, "a", encoding="utf-8") as f:
+            try:
+                import fcntl
+
+                fcntl.flock(f, fcntl.LOCK_EX)
+                f.write(line)
+                f.flush()
+                os.fsync(f.fileno())
+            finally:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                except Exception:
+                    pass
+
     def _postprocess(
         self,
         inputs: list[_InternalAgentLoopOutput],
@@ -966,9 +1085,9 @@ class AgentLoopWorker:
 
         # add reward_extra_info to non_tensor_batch
         reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
-        reward_extra_keys = list(reward_extra_infos[0].keys())
+        reward_extra_keys = sorted({key for info in reward_extra_infos for key in info.keys()})
         for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+            non_tensor_batch[key] = np.array([info.get(key) for info in reward_extra_infos], dtype=object)
 
         # Add multi_modal_inputs to non_tensor_batch if any samples have them
         multi_modal_inputs_list = [input.multi_modal_inputs for input in inputs]
@@ -1198,11 +1317,13 @@ class AgentLoopManager:
         Returns:
             DataProto: Output batch.
         """
-        chunkes = prompts.chunk(len(self.agent_loop_workers))
+        num_chunks = math.gcd(len(prompts), len(self.agent_loop_workers))
+        num_chunks = max(1, num_chunks)
+        chunkes = prompts.chunk(num_chunks)
         outputs = await asyncio.gather(
             *[
                 worker.generate_sequences.remote(chunk)
-                for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True)
+                for worker, chunk in zip(self.agent_loop_workers[:num_chunks], chunkes, strict=True)
             ]
         )
         output = DataProto.concat(outputs)

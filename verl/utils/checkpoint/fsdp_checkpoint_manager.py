@@ -41,6 +41,28 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+_LORA_STATE_KEY_FRAGMENTS = (
+    "lora_",
+    ".lora_A.",
+    ".lora_B.",
+    ".lora_embedding_A.",
+    ".lora_embedding_B.",
+    ".lora_magnitude_vector.",
+    "modules_to_save",
+)
+
+
+def _checkpoint_offload_to_cpu() -> bool:
+    value = os.getenv("VERL_FSDP_CKPT_OFFLOAD_TO_CPU")
+    if value is None:
+        return True
+    return value.lower() not in {"0", "false", "no", "off"}
+
+
+def _is_lora_state_key(key: str) -> bool:
+    return any(fragment in key for fragment in _LORA_STATE_KEY_FRAGMENTS)
+
+
 @dataclass
 class FSDPConfig:
     """Configuration for FSDP checkpointing.
@@ -118,6 +140,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         # check if the checkpoint_load_contents is valid
         if self.should_load_model:
             assert self.model is not None, "model must be provided when checkpoint_contents.load includes ['model']"
+        should_load_lora_model = "lora_model" in self.checkpoint_load_contents
+        if should_load_lora_model:
+            assert self.model is not None, (
+                "model must be provided when checkpoint_contents.load includes ['lora_model']"
+            )
         if self.should_load_optimizer:
             assert self.optimizer is not None, (
                 "optimizer must be provided when checkpoint_contents.load includes ['optimizer']"
@@ -126,7 +153,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         # every rank download its own checkpoint
         state_dict_cfg = (
             ShardedStateDictConfig(offload_to_cpu=True if is_cuda_available else False)
-            if self.should_load_model
+            if self.should_load_model or should_load_lora_model
             else None
         )
         optim_cfg = (
@@ -135,12 +162,20 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             else None
         )
         with get_fsdp_state_ctx(self.model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
-            if self.should_load_model:
+            if self.should_load_model or should_load_lora_model:
                 remote_model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt")
                 local_model_path = copy_to_local(remote_model_path)
                 model_state_dict = torch.load(local_model_path, weights_only=False)
-                self.model.load_state_dict(model_state_dict)
-                log_with_rank(f"Loaded model from {remote_model_path}", rank=self.rank, logger=logger)
+                result = self.model.load_state_dict(model_state_dict, strict=not should_load_lora_model)
+                if should_load_lora_model:
+                    log_with_rank(
+                        f"Loaded LoRA model state from {remote_model_path}; "
+                        f"missing={len(result.missing_keys)} unexpected={len(result.unexpected_keys)}",
+                        rank=self.rank,
+                        logger=logger,
+                    )
+                else:
+                    log_with_rank(f"Loaded model from {remote_model_path}", rank=self.rank, logger=logger)
 
             if self.should_load_optimizer:
                 remote_optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
@@ -214,14 +249,29 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         # check if the checkpoint_save_contents is valid
         if self.should_save_model:
             assert self.model is not None, "model must be provided when checkpoint_contents.save includes ['model']"
+        should_save_lora_model = "lora_model" in self.checkpoint_save_contents
+        if should_save_lora_model:
+            assert self.model is not None, (
+                "model must be provided when checkpoint_contents.save includes ['lora_model']"
+            )
         if self.should_save_optimizer:
             assert self.optimizer is not None, (
                 "optimizer must be provided when checkpoint_contents.save includes ['optimizer']"
             )
 
         # every rank will save its own model and optim shard
-        state_dict_cfg = ShardedStateDictConfig(offload_to_cpu=True if is_cuda_available else False)
-        optim_cfg = ShardedOptimStateDictConfig(offload_to_cpu=True if is_cuda_available else False)
+        # CPU offload is the upstream default, but for colocated actor+vLLM runs it can push node RAM over Ray's
+        # OOM threshold while checkpointing. Keep it configurable so large LoRA jobs can checkpoint from GPU shards.
+        save_offload_to_cpu = bool(is_cuda_available and _checkpoint_offload_to_cpu())
+        if self.rank == 0:
+            log_with_rank(
+                f"FSDP checkpoint save offload_to_cpu={save_offload_to_cpu}",
+                rank=self.rank,
+                logger=logger,
+                log_only_rank_0=True,
+            )
+        state_dict_cfg = ShardedStateDictConfig(offload_to_cpu=save_offload_to_cpu)
+        optim_cfg = ShardedOptimStateDictConfig(offload_to_cpu=save_offload_to_cpu)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             with get_fsdp_state_ctx(self.model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
@@ -229,10 +279,24 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
                 extra_path = os.path.join(local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt")
 
-                if self.should_save_model:
+                if self.should_save_model or should_save_lora_model:
                     model_state_dict = self.model.state_dict()
+                    if should_save_lora_model and not self.should_save_model:
+                        model_state_dict = {
+                            key: value for key, value in model_state_dict.items() if _is_lora_state_key(key)
+                        }
+                        log_with_rank(
+                            f"Saving LoRA-only model state with {len(model_state_dict)} tensors",
+                            rank=self.rank,
+                            logger=logger,
+                        )
                     torch.save(model_state_dict, model_path)
-                    log_with_rank(f"Saved model to {os.path.abspath(model_path)}", rank=self.rank, logger=logger)
+                    log_with_rank(
+                        f"Saved {'LoRA model' if should_save_lora_model and not self.should_save_model else 'model'} "
+                        f"to {os.path.abspath(model_path)}",
+                        rank=self.rank,
+                        logger=logger,
+                    )
 
                 if self.should_save_optimizer:
                     optimizer_state_dict = self.optimizer.state_dict()

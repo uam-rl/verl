@@ -336,6 +336,8 @@ class DiffusersFSDPEngine(BaseEngine):
         return optimizer
 
     def _build_lr_scheduler(self, optimizer):
+        from torch.optim.lr_scheduler import LambdaLR
+
         from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
 
         optim_config = self.optimizer_config
@@ -345,6 +347,7 @@ class DiffusersFSDPEngine(BaseEngine):
         lr_scheduler_type = optim_config.lr_scheduler_type
         min_lr_ratio = optim_config.min_lr_ratio
         num_cycles = optim_config.num_cycles
+        wsd_decay_ratio = optim_config.wsd_decay_ratio
         zero_indexed_step = optim_config.zero_indexed_step
         if num_warmup_steps <= 0:
             num_warmup_steps_ratio = optim_config.lr_warmup_steps_ratio
@@ -364,6 +367,42 @@ class DiffusersFSDPEngine(BaseEngine):
                 num_cycles=num_cycles,
                 zero_indexed_step=zero_indexed_step,
             )
+        elif lr_scheduler_type == "wsd":
+            import math
+
+            requested_warmup_steps = num_warmup_steps
+            if total_steps <= 0:
+                num_warmup_steps = 0
+                num_decay_steps = 0
+                num_stable_steps = 0
+            else:
+                num_decay_steps = max(1, math.ceil(total_steps * wsd_decay_ratio)) if wsd_decay_ratio > 0 else 0
+                num_decay_steps = min(num_decay_steps, total_steps)
+                stable_min_steps = 1 if total_steps - num_decay_steps > 1 else 0
+                max_warmup_steps = max(0, total_steps - num_decay_steps - stable_min_steps)
+                num_warmup_steps = min(num_warmup_steps, max_warmup_steps)
+                num_stable_steps = max(0, total_steps - num_warmup_steps - num_decay_steps)
+            if self.rank == 0:
+                print(
+                    "WSD scheduler: "
+                    f"total_steps={total_steps}, requested_warmup_steps={requested_warmup_steps}, "
+                    f"warmup_steps={num_warmup_steps}, stable_steps={num_stable_steps}, "
+                    f"decay_steps={num_decay_steps}, decay_ratio={wsd_decay_ratio}"
+                )
+
+            def lr_lambda(current_step):
+                if current_step < num_warmup_steps:
+                    return float(current_step) / float(max(1, num_warmup_steps))
+                if current_step < num_warmup_steps + num_stable_steps:
+                    return 1.0
+                if current_step < total_steps:
+                    if num_decay_steps <= 1:
+                        return 0.0
+                    progress = float(current_step - num_warmup_steps - num_stable_steps) / float(num_decay_steps - 1)
+                    return max(0.0, 1.0 - progress)
+                return 0.0
+
+            lr_scheduler = LambdaLR(optimizer, lr_lambda, -1)
         else:
             raise NotImplementedError(f"LR scheduler type {lr_scheduler_type} is not supported")
         return lr_scheduler

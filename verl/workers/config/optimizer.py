@@ -94,8 +94,9 @@ class FSDPOptimizerConfig(OptimizerConfig):
             "bitsandbytes.optim").
         lr (float): Learning rate.
         min_lr_ratio (Optional[float]): Minimum LR ratio for cosine schedule.
-        lr_scheduler_type (str): LR scheduler type: "constant" or "cosine".
+        lr_scheduler_type (str): LR scheduler type: "constant", "cosine", or "wsd".
         num_cycles (float): Number of cosine cycles in LR schedule.
+        wsd_decay_ratio (float): Ratio of post-warmup steps used for linear decay in WSD.
         zero_indexed_step (bool): Whether the LR schedule uses 0-indexed steps. If True (default),
             step counting starts at 0. If False, step counting starts at 1.
     """
@@ -110,17 +111,19 @@ class FSDPOptimizerConfig(OptimizerConfig):
     warmup_style: Optional[str] = None
     lr_scheduler_type: str = "constant"
     num_cycles: float = 0.5
+    wsd_decay_ratio: float = 0.1
     override_optimizer_config: Optional[dict] = None
     zero_indexed_step: bool = True
 
     def __post_init__(self):
         if self.warmup_style is not None:
-            assert self.warmup_style in ["constant", "cosine"]
+            assert self.warmup_style in ["constant", "cosine", "wsd"]
             warnings.warn(
                 "`warmup_style` is deprecated, use `lr_scheduler_type` instead.", DeprecationWarning, stacklevel=2
             )
             self.lr_scheduler_type = self.warmup_style
-        assert self.lr_scheduler_type in ["constant", "cosine"]
+        assert self.lr_scheduler_type in ["constant", "cosine", "wsd"]
+        assert 0.0 <= self.wsd_decay_ratio <= 1.0
         return super().__post_init__()
 
 

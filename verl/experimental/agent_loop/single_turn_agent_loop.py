@@ -69,6 +69,14 @@ class SingleTurnAgentLoop(AgentLoopBase):
         if metrics.get("num_preempted") is None:
             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
         response_mask = [1] * len(output.token_ids)
+        output.extra_fields.update(
+            {
+                "stop_reason": output.stop_reason,
+                "response_token_count": len(output.token_ids),
+                "response_truncated_by_config": output.extra_fields.get("finish_reason") == "length"
+                or len(output.token_ids) >= self.response_length,
+            }
+        )
 
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,
